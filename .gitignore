@@ -3,6 +3,7 @@
 
 # Local authentication data
 /.file-manager.auth
+/.file-manager.log
 
 # Managed files and test data
 /managed/

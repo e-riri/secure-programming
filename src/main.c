@@ -14,6 +14,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
 #define AUTH_FILE ".file-manager.auth"
@@ -32,6 +33,44 @@
 static int managed_fd = -1;
 static bool authenticated;
 static char session_password[PASSWORD_SIZE];
+
+static int write_all(int fd, const unsigned char *buffer, size_t size);
+
+static int audit_event(const char *event, const char *result) {
+    char record[192];
+    struct stat status;
+    time_t now = time(NULL);
+    int length = snprintf(record, sizeof(record),
+                          "{\"time\":%lld,\"uid\":%lu,\"event\":\"%s\",\"result\":\"%s\"}\n",
+                          (long long)now, (unsigned long)geteuid(), event, result);
+    if (length < 0 || (size_t)length >= sizeof(record)) {
+        return -1;
+    }
+    int fd = open(".file-manager.log",
+                  O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC,
+                  S_IRUSR | S_IWUSR);
+    if (fd < 0) {
+        return -1;
+    }
+    if (fstat(fd, &status) != 0 || !S_ISREG(status.st_mode) ||
+        status.st_uid != geteuid() || (status.st_mode & (S_IRWXG | S_IRWXO)) != 0 ||
+        write_all(fd, (const unsigned char *)record, (size_t)length) != 0 ||
+        fsync(fd) != 0) {
+        close(fd);
+        return -1;
+    }
+    return close(fd);
+}
+
+static void audit_result(const char *event, int result) {
+    if (audit_event(event, result == 0 ? "success" : "failure") != 0) {
+        fprintf(stderr, "Audit logging failed.\n");
+    }
+}
+
+static void operation_failed(void) {
+    fprintf(stderr, "Operation failed.\n");
+}
 
 static int read_all(int fd, unsigned char *buffer, size_t size) {
     size_t offset = 0;
@@ -74,6 +113,7 @@ static int read_secret(const char *prompt, char *secret, size_t capacity) {
     struct termios original;
     struct termios hidden;
     size_t used = 0;
+    bool overflow = false;
     int result = -1;
 
     if (!isatty(STDIN_FILENO) || tcgetattr(STDIN_FILENO, &original) != 0) {
@@ -87,7 +127,7 @@ static int read_secret(const char *prompt, char *secret, size_t capacity) {
     }
 
     fprintf(stderr, "%s", prompt);
-    while (used + 1 < capacity) {
+    for (;;) {
         unsigned char character;
         ssize_t count = read(STDIN_FILENO, &character, 1);
         if (count < 0 && errno == EINTR) {
@@ -97,7 +137,7 @@ static int read_secret(const char *prompt, char *secret, size_t capacity) {
             goto done;
         }
         if (character == '\n' || character == '\r') {
-            result = 0;
+            result = overflow ? -1 : 0;
             break;
         }
         if (character == 127 || character == 8) {
@@ -109,7 +149,11 @@ static int read_secret(const char *prompt, char *secret, size_t capacity) {
         if (character < 32 || character == 127) {
             continue;
         }
-        secret[used++] = (char)character;
+        if (used + 1 < capacity) {
+            secret[used++] = (char)character;
+        } else {
+            overflow = true;
+        }
     }
 
 done:
@@ -214,7 +258,7 @@ static int setup_account(void) {
         goto done;
     }
     if (save_credentials(first) != 0) {
-        perror("Creating account");
+        operation_failed();
         goto done;
     }
     puts("Account created. Run 'login' to continue.");
@@ -247,9 +291,9 @@ static int login(void) {
         authenticated = true;
         puts("Login successful.");
     } else if (result == 0) {
-        fprintf(stderr, "Incorrect password.\n");
+        fprintf(stderr, "Authentication failed.\n");
     } else {
-        perror("Checking credentials");
+        operation_failed();
     }
     OPENSSL_cleanse(password, sizeof(password));
     return result == 1 ? 0 : -1;
@@ -440,23 +484,23 @@ static int transform_file(const char *source, const char *destination, bool encr
 
     source_fd = open_regular(source);
     if (source_fd < 0) {
-        perror("Opening source");
+        operation_failed();
         goto done;
     }
     parent_fd = open_parent(destination, leaf);
     if (parent_fd < 0) {
-        perror("Validating destination");
+        operation_failed();
         goto done;
     }
     output_fd = create_temp(parent_fd, temporary);
     if (output_fd < 0) {
-        perror("Creating temporary output");
+        operation_failed();
         goto done;
     }
     temporary_exists = true;
     context = EVP_CIPHER_CTX_new();
     if (context == NULL) {
-        fprintf(stderr, "Unable to allocate cipher context.\n");
+        operation_failed();
         goto done;
     }
 
@@ -467,8 +511,8 @@ static int transform_file(const char *source, const char *destination, bool encr
             EVP_EncryptInit_ex(context, EVP_aes_256_gcm(), NULL, NULL, NULL) != 1 ||
             EVP_CIPHER_CTX_ctrl(context, EVP_CTRL_GCM_SET_IVLEN, NONCE_SIZE, NULL) != 1 ||
             EVP_EncryptInit_ex(context, NULL, NULL, key, header + 4 + SALT_SIZE) != 1 ||
-            write_all(output_fd, header, 4 + SALT_SIZE + NONCE_SIZE) != 0) {
-            fprintf(stderr, "Unable to initialize encryption.\n");
+            write_all(output_fd, header, sizeof(header)) != 0) {
+            operation_failed();
             goto done;
         }
         for (;;) {
@@ -477,7 +521,7 @@ static int transform_file(const char *source, const char *destination, bool encr
                 continue;
             }
             if (count < 0) {
-                perror("Reading source");
+                operation_failed();
                 goto done;
             }
             if (count == 0) {
@@ -485,7 +529,7 @@ static int transform_file(const char *source, const char *destination, bool encr
             }
             if (EVP_EncryptUpdate(context, output, &output_length, input, (int)count) != 1 ||
                 write_all(output_fd, output, (size_t)output_length) != 0) {
-                fprintf(stderr, "Unable to encrypt file.\n");
+                operation_failed();
                 goto done;
             }
         }
@@ -495,7 +539,7 @@ static int transform_file(const char *source, const char *destination, bool encr
                                 header + 4 + SALT_SIZE + NONCE_SIZE) != 1 ||
             pwrite(output_fd, header + 4 + SALT_SIZE + NONCE_SIZE, TAG_SIZE,
                    4 + SALT_SIZE + NONCE_SIZE) != TAG_SIZE) {
-            fprintf(stderr, "Unable to finish encryption.\n");
+            operation_failed();
             goto done;
         }
     } else {
@@ -505,7 +549,7 @@ static int transform_file(const char *source, const char *destination, bool encr
             EVP_DecryptInit_ex(context, EVP_aes_256_gcm(), NULL, NULL, NULL) != 1 ||
             EVP_CIPHER_CTX_ctrl(context, EVP_CTRL_GCM_SET_IVLEN, NONCE_SIZE, NULL) != 1 ||
             EVP_DecryptInit_ex(context, NULL, NULL, key, header + 4 + SALT_SIZE) != 1) {
-            fprintf(stderr, "Invalid encrypted file or cipher initialization failed.\n");
+            operation_failed();
             goto done;
         }
         for (;;) {
@@ -514,7 +558,7 @@ static int transform_file(const char *source, const char *destination, bool encr
                 continue;
             }
             if (count < 0) {
-                perror("Reading encrypted source");
+                operation_failed();
                 goto done;
             }
             if (count == 0) {
@@ -522,7 +566,7 @@ static int transform_file(const char *source, const char *destination, bool encr
             }
             if (EVP_DecryptUpdate(context, output, &output_length, input, (int)count) != 1 ||
                 write_all(output_fd, output, (size_t)output_length) != 0) {
-                fprintf(stderr, "Unable to decrypt file.\n");
+                operation_failed();
                 goto done;
             }
         }
@@ -530,19 +574,19 @@ static int transform_file(const char *source, const char *destination, bool encr
                                 header + 4 + SALT_SIZE + NONCE_SIZE) != 1 ||
             EVP_DecryptFinal_ex(context, output, &output_length) != 1 ||
             write_all(output_fd, output, (size_t)output_length) != 0) {
-            fprintf(stderr, "Authentication failed; no plaintext was published.\n");
+            fprintf(stderr, "Authentication failed.\n");
             goto done;
         }
     }
 
     if (fsync(output_fd) != 0 || close(output_fd) != 0) {
         output_fd = -1;
-        perror("Flushing output");
+        operation_failed();
         goto done;
     }
     output_fd = -1;
     if (publish_temp(parent_fd, temporary, leaf) != 0) {
-        perror("Publishing output (destination must not already exist)");
+        operation_failed();
         goto done;
     }
     temporary_exists = false;
@@ -575,12 +619,12 @@ static int list_directory(const char *path) {
     DIR *directory;
     struct dirent *entry;
     if (fd < 0) {
-        perror("Opening directory");
+        operation_failed();
         return -1;
     }
     directory = fdopendir(fd);
     if (directory == NULL) {
-        perror("Reading directory");
+        operation_failed();
         close(fd);
         return -1;
     }
@@ -599,7 +643,7 @@ static int list_directory(const char *path) {
     }
     int result = errno == 0 ? 0 : -1;
     if (result != 0) {
-        perror("Reading directory");
+        operation_failed();
     }
     closedir(directory);
     return result;
@@ -609,7 +653,7 @@ static int read_file(const char *path) {
     unsigned char buffer[IO_SIZE];
     int fd = open_regular(path);
     if (fd < 0) {
-        perror("Opening file");
+        operation_failed();
         return -1;
     }
     for (;;) {
@@ -618,7 +662,7 @@ static int read_file(const char *path) {
             continue;
         }
         if (count < 0 || (count > 0 && write_all(STDOUT_FILENO, buffer, (size_t)count) != 0)) {
-            perror("Reading file");
+            operation_failed();
             close(fd);
             return -1;
         }
@@ -634,14 +678,14 @@ static int create_file(const char *path) {
     char leaf[NAME_MAX + 1];
     int parent = open_parent(path, leaf);
     if (parent < 0) {
-        perror("Validating path");
+        operation_failed();
         return -1;
     }
     int fd = openat(parent, leaf,
                     O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
                     S_IRUSR | S_IWUSR);
     if (fd < 0) {
-        perror("Creating file (existing files are not overwritten)");
+        operation_failed();
         close(parent);
         return -1;
     }
@@ -655,12 +699,12 @@ static int make_directory(const char *path) {
     char leaf[NAME_MAX + 1];
     int parent = open_parent(path, leaf);
     if (parent < 0) {
-        perror("Validating path");
+        operation_failed();
         return -1;
     }
     int result = mkdirat(parent, leaf, S_IRWXU);
     if (result != 0) {
-        perror("Creating directory");
+        operation_failed();
     } else {
         printf("Created directory: %s\n", path);
     }
@@ -670,24 +714,57 @@ static int make_directory(const char *path) {
 
 static int delete_file(const char *path) {
     char leaf[NAME_MAX + 1];
-    struct stat status;
     int parent = open_parent(path, leaf);
+    int fd;
+    struct stat status;
     if (parent < 0) {
-        perror("Validating path");
+        operation_failed();
         return -1;
     }
-    if (fstatat(parent, leaf, &status, AT_SYMLINK_NOFOLLOW) != 0 ||
-        !S_ISREG(status.st_mode)) {
-        if (errno == 0) {
-            errno = EINVAL;
+    fd = openat(parent, leaf, O_WRONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0 || fstat(fd, &status) != 0 || !S_ISREG(status.st_mode) ||
+        status.st_nlink != 1) {
+        if (fd >= 0) {
+            close(fd);
         }
-        perror("Deleting file (only regular files are supported)");
         close(parent);
+        operation_failed();
         return -1;
     }
-    int result = unlinkat(parent, leaf, 0);
+    unsigned char zeros[IO_SIZE] = {0};
+    off_t remaining = status.st_size;
+    int result = 0;
+    while (remaining > 0) {
+        size_t chunk = remaining < (off_t)sizeof(zeros)
+                           ? (size_t)remaining
+                           : sizeof(zeros);
+        if (write_all(fd, zeros, chunk) != 0) {
+            result = -1;
+            break;
+        }
+        remaining -= (off_t)chunk;
+    }
+    OPENSSL_cleanse(zeros, sizeof(zeros));
+    if (result == 0 && fsync(fd) != 0) {
+        result = -1;
+    }
+    if (close(fd) != 0) {
+        result = -1;
+    }
+    struct stat current;
+    if (result == 0 &&
+        (fstatat(parent, leaf, &current, AT_SYMLINK_NOFOLLOW) != 0 ||
+         current.st_dev != status.st_dev || current.st_ino != status.st_ino)) {
+        result = -1;
+    }
+    if (result == 0) {
+        result = unlinkat(parent, leaf, 0);
+    }
+    if (result == 0) {
+        result = fsync(parent);
+    }
     if (result != 0) {
-        perror("Deleting file");
+        operation_failed();
     } else {
         printf("Deleted: %s\n", path);
     }
@@ -765,11 +842,13 @@ static int command_loop(void) {
             while ((character = getchar()) != '\n' && character != EOF) {
             }
             fprintf(stderr, "Input line is too long.\n");
+            audit_result("invalid_input", -1);
             continue;
         }
         int count = parse_line(line, arguments);
         if (count < 0) {
             fprintf(stderr, "Invalid command line (too many arguments or unmatched quote).\n");
+            audit_result("invalid_input", -1);
             continue;
         }
         if (count == 0) {
@@ -780,31 +859,43 @@ static int command_loop(void) {
         } else if (strcmp(arguments[0], "exit") == 0 && count == 1) {
             break;
         } else if (strcmp(arguments[0], "setup") == 0 && count == 1) {
-            (void)setup_account();
+            int result = setup_account();
+            audit_result("account_setup", result);
         } else if (strcmp(arguments[0], "login") == 0 && count == 1) {
-            (void)login();
+            int result = login();
+            audit_result("authentication", result);
         } else if (strcmp(arguments[0], "logout") == 0 && count == 1) {
             OPENSSL_cleanse(session_password, sizeof(session_password));
             authenticated = false;
             puts("Logged out.");
+            audit_result("logout", 0);
         } else if (!authenticated) {
             fprintf(stderr, "Log in before using file commands.\n");
+            audit_result("access_denied", -1);
         } else if (strcmp(arguments[0], "list") == 0 && count <= 2) {
-            (void)list_directory(count == 2 ? arguments[1] : NULL);
+            int result = list_directory(count == 2 ? arguments[1] : NULL);
+            audit_result("list", result);
         } else if (strcmp(arguments[0], "read") == 0 && count == 2) {
-            (void)read_file(arguments[1]);
+            int result = read_file(arguments[1]);
+            audit_result("read", result);
         } else if (strcmp(arguments[0], "create") == 0 && count == 2) {
-            (void)create_file(arguments[1]);
+            int result = create_file(arguments[1]);
+            audit_result("create", result);
         } else if (strcmp(arguments[0], "mkdir") == 0 && count == 2) {
-            (void)make_directory(arguments[1]);
+            int result = make_directory(arguments[1]);
+            audit_result("mkdir", result);
         } else if (strcmp(arguments[0], "delete") == 0 && count == 2) {
-            (void)delete_file(arguments[1]);
+            int result = delete_file(arguments[1]);
+            audit_result("delete", result);
         } else if (strcmp(arguments[0], "encrypt") == 0 && count == 3) {
-            (void)transform_file(arguments[1], arguments[2], true);
+            int result = transform_file(arguments[1], arguments[2], true);
+            audit_result("encrypt", result);
         } else if (strcmp(arguments[0], "decrypt") == 0 && count == 3) {
-            (void)transform_file(arguments[1], arguments[2], false);
+            int result = transform_file(arguments[1], arguments[2], false);
+            audit_result("decrypt", result);
         } else {
             fprintf(stderr, "Unknown command or invalid arguments. Type 'help'.\n");
+            audit_result("invalid_command", -1);
         }
     }
     OPENSSL_cleanse(session_password, sizeof(session_password));
@@ -814,17 +905,22 @@ static int command_loop(void) {
 
 int main(void) {
     if (mkdir(MANAGED_DIR, S_IRWXU) != 0 && errno != EEXIST) {
-        perror("Creating managed directory");
+        operation_failed();
         return EXIT_FAILURE;
     }
     managed_fd = open(MANAGED_DIR,
                       O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (managed_fd < 0) {
-        perror("Opening managed directory");
+        operation_failed();
         return EXIT_FAILURE;
     }
     if (fchmod(managed_fd, S_IRWXU) != 0) {
-        perror("Protecting managed directory");
+        operation_failed();
+        close(managed_fd);
+        return EXIT_FAILURE;
+    }
+    if (audit_event("application_started", "success") != 0) {
+        fprintf(stderr, "Audit logging unavailable.\n");
         close(managed_fd);
         return EXIT_FAILURE;
     }
